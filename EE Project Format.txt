@@ -1,0 +1,213 @@
+// 4WD Floor Cleaning Robot: Faster Speed, 30 cm Obstacle Detection, Fixed 90° Right Turn + Corner Escape
+// Board: Arduino Uno + L298N (4 motors wired in parallel by side) + HC-SR04
+
+// ---------- PINS (match your wiring) ----------
+const int ENA = 5;    // Left side speed (front-left + rear-left)
+const int IN1 = 6;    // Left side direction
+const int IN2 = 7;    // Left side direction
+const int IN3 = 8;    // Right side direction
+const int IN4 = 9;    // Right side direction
+const int ENB = 10;   // Right side speed (front-right + rear-right)
+
+const int TRIG_PIN = 2;
+const int ECHO_PIN = 3;
+
+// ---------- SETTINGS YOU CAN CHANGE ----------
+int SPEED_A = 130;                        // Cruise speed (left side) — lower faster side if it drifts
+int SPEED_B = 130;                        // Cruise speed (right side)
+int REVERSE_SPEED = 145;                  // Speed while backing up
+int TURN_SPEED = 220;                     // Speed for 4WD pivot turns
+
+const int STOP_DISTANCE_CM = 30;          // Trigger avoidance when obstacle is closer than this
+const int CLEAR_DISTANCE_CM = 40;         // Must be clearer than this after a turn to resume driving
+
+const unsigned long START_DELAY_MS = 3000;   // Wait time after switch-on
+const unsigned long REVERSE_TIME_MS = 400;   // How long to back up before turning
+const unsigned long TURN_90_MS = 1265;        // Tune this in steps of 50 ms until it pivots ~90°
+
+const bool FLIP_MOTOR_A = true;           // Flip if left side spins backward
+const bool FLIP_MOTOR_B = true;           // Flip if right side spins backward
+const bool KICK_START = true;
+
+// ---------- VARIABLES ----------
+bool moving = false;
+int wallCount = 0;
+
+void setup() {
+  pinMode(ENA, OUTPUT);
+  pinMode(IN1, OUTPUT);
+  pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT);
+  pinMode(IN4, OUTPUT);
+  pinMode(ENB, OUTPUT);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  Serial.begin(9600);
+  stopMotors();
+  Serial.println("4WD Robot ready. Starting soon...");
+  delay(START_DELAY_MS);
+}
+
+void loop() {
+  long distance = readFilteredDistanceCm();
+
+  if (distance == -1) {
+    Serial.println("Noisy reading ignored.");
+    return;
+  }
+
+  Serial.print("Distance: ");
+  Serial.print(distance);
+  Serial.println(" cm");
+
+  if (distance <= STOP_DISTANCE_CM) {
+    if (wallCount < 10) wallCount++;
+
+    if (wallCount >= 2) {
+      Serial.println("Obstacle confirmed! Backing up and turning 90 degrees right...");
+      avoidObstacle();
+      wallCount = 0;
+    }
+  } else {
+    wallCount = 0;
+    if (!moving) {
+      driveForward();
+      moving = true;
+      Serial.println("Driving forward.");
+    }
+  }
+}
+
+// Stop -> Back up -> Turn 90° right -> Turn another 90° if stuck in a corner
+void avoidObstacle() {
+  stopMotors();
+  moving = false;
+  delay(250);
+
+  driveBackward();
+  delay(REVERSE_TIME_MS);
+
+  stopMotors();
+  delay(200);
+
+  Serial.println("Turning right 90 degrees...");
+  turnRight();
+  delay(TURN_90_MS);
+
+  stopMotors();
+  delay(250);
+
+  // Corner escape: if still blocked, turn another 90° until path is clear
+  for (int tries = 0; tries < 3; tries++) {
+    long checkDist = readFilteredDistanceCm();
+    if (checkDist == -1 || checkDist > CLEAR_DISTANCE_CM) {
+      break;
+    }
+    Serial.println("Corner detected. Turning another 90 degrees...");
+    turnRight();
+    delay(TURN_90_MS);
+    stopMotors();
+    delay(250);
+  }
+}
+
+// ---------- MOTOR HELPERS ----------
+// dir: 1 = forward, -1 = backward, 0 = stop
+void setLeftMotors(int dir, int speed) {
+  if (dir == 0) {
+    analogWrite(ENA, 0);
+    digitalWrite(IN1, LOW);
+    digitalWrite(IN2, LOW);
+    return;
+  }
+  bool forward = (dir > 0);
+  bool pinHigh = FLIP_MOTOR_A ? !forward : forward;
+  digitalWrite(IN1, pinHigh ? HIGH : LOW);
+  digitalWrite(IN2, pinHigh ? LOW : HIGH);
+  analogWrite(ENA, speed);
+}
+
+void setRightMotors(int dir, int speed) {
+  if (dir == 0) {
+    analogWrite(ENB, 0);
+    digitalWrite(IN3, LOW);
+    digitalWrite(IN4, LOW);
+    return;
+  }
+  bool forward = (dir > 0);
+  bool pinHigh = FLIP_MOTOR_B ? !forward : forward;
+  digitalWrite(IN3, pinHigh ? HIGH : LOW);
+  digitalWrite(IN4, pinHigh ? LOW : HIGH);
+  analogWrite(ENB, speed);
+}
+
+void driveForward() {
+  if (KICK_START) {
+    setLeftMotors(1, 180);
+    setRightMotors(1, 180);
+    delay(100);
+  }
+  setLeftMotors(1, SPEED_A);
+  setRightMotors(1, SPEED_B);
+}
+
+void driveBackward() {
+  setLeftMotors(-1, REVERSE_SPEED);
+  setRightMotors(-1, REVERSE_SPEED);
+}
+
+void turnRight() {
+  setLeftMotors(1, TURN_SPEED);    // Left wheels forward
+  setRightMotors(-1, TURN_SPEED);  // Right wheels backward
+}
+
+void stopMotors() {
+  setLeftMotors(0, 0);
+  setRightMotors(0, 0);
+}
+
+// ---------- ULTRASONIC FILTER ----------
+long readFilteredDistanceCm() {
+  const int TARGET_VALID = 5;
+  const int MAX_ATTEMPTS = 7;
+  long readings[TARGET_VALID];
+  int validCount = 0;
+
+  for (int attempt = 0; attempt < MAX_ATTEMPTS && validCount < TARGET_VALID; attempt++) {
+    long d = readSinglePingCm();
+    if (d != -1) {
+      readings[validCount++] = d;
+    }
+    delay(40);
+  }
+
+  if (validCount < 3) return -1;
+
+  for (int i = 0; i < validCount - 1; i++) {
+    for (int j = i + 1; j < validCount; j++) {
+      if (readings[j] < readings[i]) {
+        long temp = readings[i];
+        readings[i] = readings[j];
+        readings[j] = temp;
+      }
+    }
+  }
+  return readings[validCount / 2];
+}
+
+long readSinglePingCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 25000);
+  if (duration == 0) return 999;
+
+  long cm = (duration * 34L) / 2000L;
+  if (cm < 2) return -1;
+  return cm;
+}
